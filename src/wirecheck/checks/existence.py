@@ -243,6 +243,45 @@ def unknowable_module(ctx: CheckContext, dotted: str) -> bool:
     return ctx.index.is_ignored(_candidate_paths(ctx, dotted))  # generated code such as protobuf or schema classes
 
 
+def _top_level_import_path(ctx: CheckContext, start: str, goal: str) -> list[str] | None:
+    """Find a path of top-level `from module import name` dependencies.
+
+    Function-local, TYPE_CHECKING, try-guarded and star imports are excluded
+    because they do not establish the same eager import dependency.
+    """
+    if start == goal:
+        return [start]
+
+    graph: dict[str, set[str]] = {}
+
+    for module in (*ctx.index.by_path.values(), *ctx.index.scripts.values()):
+        for imp in module.imports:
+            if imp.in_function or imp.type_checking or imp.in_try or imp.is_star or imp.name is None or not imp.module:
+                continue
+
+            target = ctx.index.resolve(imp.module)
+            if target is None:
+                continue
+
+            graph.setdefault(module.name, set()).add(target.name)
+
+    queue: list[tuple[str, list[str]]] = [(start, [start])]
+    visited = {start}
+
+    while queue:
+        current, path = queue.pop(0)
+
+        for dependency in graph.get(current, set()):
+            if dependency == goal:
+                return [*path, dependency]
+
+            if dependency not in visited:
+                visited.add(dependency)
+                queue.append((dependency, [*path, dependency]))
+
+    return None
+
+
 def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
     """WC101: imports of project modules or names that do not exist."""
     idx = ctx.index
@@ -250,6 +289,23 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
         for imp in m.imports:
             if imp.in_try or not ctx.is_new_line(m, imp.line) or not idx.is_project_module(imp.module):
                 continue
+
+            if imp.name is not None and not imp.is_star and not imp.in_function and not imp.type_checking:
+                target = idx.resolve(imp.module)
+                if target is not None:
+                    path = _top_level_import_path(ctx, target.name, m.name)
+                    if path is not None:
+                        route = " -> ".join(path)
+                        yield finding(
+                            "WC101",
+                            Severity.WARNING,
+                            m,
+                            imp.line,
+                            f"This `from` import may create a circular import: `{m.name}` -> {route}",
+                            "The dependency cycle is statically visible, but whether it causes an ImportError depends on import order and whether the requested names are bound before the cycle returns.",
+                            f"{m.name}->{route}",
+                        )
+
             target = idx.resolve(imp.module)
             if imp.name is None or imp.is_star:
                 if target is not None:
