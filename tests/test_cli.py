@@ -461,6 +461,30 @@ def test_staged_cli_ignores_unstaged_relaxations(project, capsys):
     assert "WC100" in capsys.readouterr().out
 
 
+def test_check_paths_resolve_from_current_directory_first(project, fake_engine, monkeypatch):
+    current_dir = project / "app"
+    (current_dir / "pay.py").write_text("VALUE = 1\n")
+    monkeypatch.chdir(current_dir)
+
+    # Reproduce the reported issue: file exists in cwd, not repository root.
+    assert cli.main(["check", "pay.py"]) == 0
+    assert fake_engine.calls[-1]["paths"] == ["app/pay.py"]
+
+    # When both paths exist, the current-directory path wins.
+    (project / "pay.py").write_text("VALUE = 2\n")
+    assert cli.main(["check", "pay.py"]) == 0
+    assert fake_engine.calls[-1]["paths"] == ["app/pay.py"]
+
+    # Explicit --root preserves the existing root-relative behaviour.
+    assert cli.main(["check", "--root", str(project), "pay.py"]) == 0
+    assert fake_engine.calls[-1]["paths"] == ["pay.py"]
+
+    # If the current-directory path is absent, fall back to repository root.
+    (current_dir / "pay.py").unlink()
+    assert cli.main(["check", "pay.py"]) == 0
+    assert fake_engine.calls[-1]["paths"] == ["pay.py"]
+
+
 def test_check_path_validation(project, capsys, tmp_path_factory):
     (project / "old_dir").mkdir()
     (project / "old_dir" / "gone.py").write_text("VALUE = 1\n")
