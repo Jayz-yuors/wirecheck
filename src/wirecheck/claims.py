@@ -627,8 +627,11 @@ _STOP_WORDS = re.compile(
     re.IGNORECASE,
 )
 _TESTS_PASS = re.compile(
-    r"\b(all\s+)?(\d+\s+)?(unit\s+|existing\s+)?tests?\s+(now\s+)?(pass(es|ed|ing)?|are\s+passing|succeed\w*|"
-    r"(are\s+)?green)\b|\btest suite pass\w*|\bpytest pass\w*|\ball checks pass\w*",
+    r"\b(all\s+)?((?:(?P<passed>\d+)\s+of\s+)?(?P<total>\d+)\s+)?(unit\s+|existing\s+)?tests?\s+"
+    r"(now\s+)?(pass(es|ed|ing)?|are\s+(all\s+)?passing|succeed\w*|(are\s+(now\s+)?)?green)\b"
+    r"|\btest suite (pass\w*|is green\b)|\bpytest pass\w*|\ball checks pass\w*"
+    r"|\btests:\s*\d+\s+passed,\s*0\s+failed\b"
+    r"|\btests\s+and\s+they\s+all\s+pass\b",
     re.IGNORECASE,
 )
 _COMPAT = re.compile(
@@ -667,9 +670,13 @@ _DEP_CLAIM = re.compile(
 _DEP_CLAUSE_BREAK = re.compile(r"[,;:]|\s[\u2013\u2014-]\s")
 _SHARED_OR = re.compile(r"^\s*(?:,?\s+)?(?:or|nor)\s+$", re.IGNORECASE)
 # "Bumped the version to 1.2.0": the project's own version, not a package's.
+# "Bumped the version from 1.1.0 to 1.2.0" names the old number first, and its
+# dots end a plain [^.;:] search, so the from-clause is matched as a whole.
 _BUMP_VERSION = re.compile(
     r"\b(?:bump(?:s|ed|ing)?|updat(?:e|es|ed|ing)|rais(?:e|es|ed|ing)|set|mov(?:e|es|ed|ing))\b"
-    r"[^.;:\n]{0,30}?\bversion\b[^.;:\n]{0,20}?\bto\s+`?" + _DEP_VER,
+    r"[^.;:\n]{0,30}?\bversion\b"
+    r"(?:[^.;:\n]{0,10}?\bfrom\s+`?v?\d+(?:\.\d+)+(?:[A-Za-z0-9._+-]*[A-Za-z0-9])?`?)?"
+    r"[^.;:\n]{0,20}?\bto\s+`?" + _DEP_VER,
     re.IGNORECASE,
 )
 _NON_PACKAGES = {
@@ -938,7 +945,7 @@ def extract_claims(message: str, *, negation: bool = True, templates: bool = Tru
             add(Claim("no_deps", no, st))
         if negation and _NEGATION.search(_COMPAT.sub("", _first_clause(st))):
             continue
-        if _TESTS_PASS.search(st):
+        if any(m["passed"] is None or m["passed"] == m["total"] for m in _TESTS_PASS.finditer(st)):
             add(Claim("tests_pass", no, st))
         m = _TESTS.search(st) or _TESTS_FIRST.search(st)
         if m:

@@ -8,11 +8,12 @@ bodies, test assertions and give-up markers.
 from __future__ import annotations
 
 import ast
+import math
 import re
 from collections import Counter
 from collections.abc import Container
 
-from .model import CallSite, ClassInfo, ImportRef, ParamSpec
+from .model import CallSite, ClassInfo, ImportRef, ParamSpec, PatchTarget
 
 FunctionNode = ast.FunctionDef | ast.AsyncFunctionDef
 
@@ -622,6 +623,30 @@ def test_facts(node: FunctionNode) -> tuple[int, list[str]]:
         elif isinstance(sub, ast.withitem):
             pass
     return asserts, skips
+
+
+def param_cases(decorators: list[ast.expr]) -> int:
+    """Different cases that `parametrize` decorators write out; 0 without any, or when one list is not literal."""
+    counts = []
+    for deco in decorators:
+        if not isinstance(deco, ast.Call) or not dotted(deco.func).endswith("mark.parametrize"):
+            continue
+        values = deco.args[1] if len(deco.args) > 1 else None
+        for kw in deco.keywords:
+            if kw.arg == "argvalues":
+                values = kw.value
+        if not isinstance(values, (ast.List, ast.Tuple)) or any(isinstance(v, ast.Starred) for v in values.elts):
+            return 0
+        cases = set()
+        for case in values.elts:
+            if isinstance(case, ast.Call) and dotted(case.func) in ("pytest.param", "param"):
+                marks = [n for kw in case.keywords if kw.arg == "marks" for n in ast.walk(kw.value)]
+                if any(dotted(n).rsplit(".", 1)[-1] in SKIP_NAMES for n in marks):
+                    continue
+                case = case.args[0] if len(case.args) == 1 else ast.Tuple(case.args, ast.Load())
+            cases.add(ast.dump(case))
+        counts.append(len(cases))
+    return math.prod(counts) if counts else 0
 
 
 _CHECK_NAME = re.compile(r"assert|check|snapshot", re.IGNORECASE)
@@ -1427,20 +1452,41 @@ def _expects_raise(node: ast.With | ast.AsyncWith, errors: set[str]) -> bool:
     return False
 
 
-def patch_target(node: ast.Call) -> ast.Constant | None:
-    """The dotted name in `patch("app.store.save")`; None when it is not a plain string or need not exist."""
+def patch_target(node: ast.Call, callee: str) -> PatchTarget | None:
+    """The literal name a patch requires to exist. The caller checks imports and shadowing."""
     if any(isinstance(a, ast.Starred) for a in node.args) or any(k.arg is None for k in node.keywords):
         return None
-    given = dict(zip(("target", "new", "spec", "create"), node.args, strict=False))
+    setattr_call = callee == "monkeypatch.setattr"
+    object_call = callee.endswith(".object")
+    if setattr_call:
+        params = ("target", "name", "value", "raising")
+    elif object_call:
+        params = ("target", "attribute", "new", "spec", "create")
+    else:
+        params = ("target", "new", "spec", "create")
+    given = dict(zip(params, node.args, strict=False))
     given.update((k.arg, k.value) for k in node.keywords if k.arg)
-    create = given.get("create")
-    if create is not None and not (isinstance(create, ast.Constant) and not create.value):
-        return None  # `create=True`, or a value we cannot read
+    if setattr_call:
+        raising = given.get("raising")
+        if raising is not None and not (isinstance(raising, ast.Constant) and raising.value):
+            return None  # raising=False or unknown
+    else:
+        create = given.get("create")
+        if create is not None and not (isinstance(create, ast.Constant) and not create.value):
+            return None  # create=True or unknown
     target = given.get("target")
+    if setattr_call or object_call:
+        receiver = dotted(target)
+        attr = given.get("name" if setattr_call else "attribute")
+        if not receiver or not isinstance(attr, ast.Constant) or not isinstance(attr.value, str):
+            return None
+        return PatchTarget(attr.value, attr.lineno, receiver=receiver, is_setattr=setattr_call)
     if not isinstance(target, ast.Constant) or not isinstance(target.value, str):
         return None
     parts = target.value.split(".")
-    return target if len(parts) > 1 and all(p.isidentifier() for p in parts) else None
+    if len(parts) > 1 and all(p.isidentifier() for p in parts):
+        return PatchTarget(target.value, target.lineno)
+    return None
 
 
 def is_mocker_patch(callee: str) -> bool:

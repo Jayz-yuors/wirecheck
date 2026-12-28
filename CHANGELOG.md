@@ -19,8 +19,12 @@
 - WC103 knows that `from app import Net` gives a class when `app/__init__.py` imports it from `Net.py` (#279).
 - WC103 leaves an attribute alone that `hasattr`, `except AttributeError` or `pytest.raises(AttributeError)` guards, and
   one that another copy of the module defines, such as a file next to a script (#279).
+- WC403 no longer reports deleted tests that became a new parametrized test in the same file with at least as many
+  cases (#407).
 
 **Catches more**
+- WC104 reports a local variable that is read above every line that sets it, so it raises
+  `UnboundLocalError` (#411).
 - WC401 warns when the real body of an existing function became a single `return` of a constant, such as
   `return True` (#106).
 

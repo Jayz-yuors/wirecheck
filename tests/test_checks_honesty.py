@@ -1807,3 +1807,136 @@ def test_wc403_hidden_test_survives_the_cache_and_an_old_cache_is_reparsed(repo)
             symbol.pop("hidden_tests", None)
     cache.write_text(json.dumps(saved), encoding="utf-8")
     assert findings_for(repo.check(use_cache=True), "WC403")
+
+
+_GONE = "def test_one():\n    assert charge(1) == 100\n\n\ndef test_two():\n    assert charge(2) == 200\n"
+_THIRD = "\n\ndef test_three():\n    assert charge(3) == 300\n"
+_FREE = "def test_free():\n    assert not charge(0)\n\n\n"
+_CASES = "@pytest.mark.parametrize('n, r', [(1, 100), (2, 200)])\n"
+_AMOUNTS = "def test_amounts(n, r):\n    assert charge(n) == r\n"
+_METHOD = "    def test_amounts(self, n, r):\n        assert charge(n) == r\n"
+
+
+def _cases(values: str) -> str:
+    return f"@pytest.mark.parametrize('n, r', {values})\n" + _AMOUNTS
+
+
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        (_GONE, _CASES + _AMOUNTS),
+        (_GONE, _cases("[(1, 100), (2, 200), (3, 300)]")),
+        (_GONE, "@pytest.mark.parametrize(argnames='n, r', argvalues=((1, 100), (2, 200)))\n" + _AMOUNTS),
+        (
+            _GONE + _THIRD,
+            "@pytest.mark.parametrize('n', [1, 2])\n@pytest.mark.parametrize('r', [100, 200])\n" + _AMOUNTS,
+        ),
+        (_GONE, _cases("[pytest.param(1, 100, id='one'), pytest.param(2, 200, marks=pytest.mark.slow)]")),
+        (_GONE, _CASES + "class TestAmounts:\n" + _METHOD),
+        (
+            _GONE + _THIRD,
+            _CASES + "class TestAmounts:\n" + _METHOD + "\n" + _METHOD.replace("amounts", "again"),
+        ),
+        (_GONE, _cases("[(1, 100)]") + "\n\n" + _cases("[(2, 200)]").replace("amounts", "refunds")),
+        (_FREE + _GONE, _FREE.replace("test_free", "test_nothing") + _CASES + _AMOUNTS),  # a rename needs no case
+        ("pytestmark = pytest.mark.xfail\n\n\n" + _GONE, "pytestmark = pytest.mark.xfail\n\n\n" + _CASES + _AMOUNTS),
+    ],
+    ids=[
+        "issue",
+        "more-cases",
+        "keywords",
+        "stacked",
+        "param",
+        "class",
+        "class-two-methods",
+        "two-tests",
+        "one-renamed",
+        "same-skip",
+    ],
+)
+def test_wc403_tests_that_became_a_parametrized_test_stay_silent(repo, old, new):
+    assert not _hides(repo, old, new)
+
+
+@pytest.mark.parametrize(
+    "new",
+    [
+        _cases("[(1, 100)]"),
+        _cases("[(1, 100), (1, 100)]"),
+        _cases("[(1, 100), pytest.param(1, 100, id='again')]"),
+        "CASES = [(1, 100), (2, 200)]\n\n\n" + _cases("CASES"),
+        _cases("[(1, 100), *more()]"),
+        _cases("[(n, n * 100) for n in (1, 2)]"),
+        _cases("[]"),
+        "@pytest.mark.parametrize('n', [1, 2])\n@pytest.mark.parametrize('r', results())\n" + _AMOUNTS,
+        _cases("[(1, 100), pytest.param(2, 200, marks=pytest.mark.skip(reason='later'))]"),
+        _cases("[(1, 100), pytest.param(2, 200, marks=[pytest.mark.slow, pytest.mark.xfail])]"),
+        "@pytest.mark.skip\n" + _CASES + _AMOUNTS,
+        _CASES + "def test_amounts(n, r):\n    check(n, r)\n",
+        _CASES + "class Amounts:\n" + _METHOD,
+        "@pytest.mark.usefixtures('a', ['b', 'c'])\n" + _AMOUNTS,
+    ],
+    ids=[
+        "one-case",
+        "same-case-twice",
+        "same-case-as-param",
+        "variable",
+        "unpacked",
+        "comprehension",
+        "empty",
+        "one-unknown",
+        "skipped-param",
+        "xfail-in-list",
+        "skipped-test",
+        "no-assertion",
+        "helper-class",
+        "other-mark",
+    ],
+)
+def test_wc403_too_few_written_cases_are_still_reported(repo, new):
+    assert [f.symbol for f in _hides(repo, _GONE, new) if "was deleted" in f.message] == ["test_one", "test_two"]
+
+
+def test_wc403_three_tests_that_became_two_cases_are_all_reported(repo):
+    hits = _hides(repo, _GONE + _THIRD, _CASES + _AMOUNTS)
+    assert {f.symbol for f in hits} == {"test_one", "test_two", "test_three"}
+
+
+def test_wc403_cases_of_a_deleted_parametrized_test_count_too(repo):
+    old = _cases("[(1, 100), (2, 200), (3, 300)]").replace("test_amounts", "test_three") + "\n\n" + _FREE
+    assert [f.symbol for f in _hides(repo, old, _CASES + _AMOUNTS)] == ["test_free"]
+    repo.write({"tests/test_total.py": "import pytest\nfrom app.pay import charge\n\n\n" + old})
+    more = _cases("[(1, 100), (2, 200), (3, 300), (0, 0)]")
+    repo.write({"tests/test_total.py": "import pytest\nfrom app.pay import charge\n\n\n" + more})
+    assert not findings_for(repo.check(), "WC403")
+
+
+def test_wc403_a_similar_name_uses_up_one_case(repo):
+    similar = "\n\ndef test_amounts_of_three():\n    assert charge(3) == 300\n"
+    hits = _hides(repo, _GONE + similar, _CASES + _AMOUNTS)
+    assert [f.symbol for f in hits] == ["test_one", "test_two"]
+
+
+def test_wc403_cases_that_are_not_new_in_the_file_do_not_count(repo):
+    old = _CASES + _AMOUNTS
+    assert len(_hides(repo, old + "\n\n" + _GONE, old)) == 2
+    repo.write({"tests/test_total.py": old + "\n\n" + _GONE}).commit("again")
+    repo.write({"tests/test_total.py": old})
+    repo.write({"tests/test_other.py": "import pytest\nfrom app.pay import charge\n\n\n" + old})
+    assert len(findings_for(repo.check(), "WC403")) == 2
+
+
+def test_wc403_cases_survive_the_cache_and_an_old_cache_is_reparsed(repo):
+    head = "import pytest\nfrom app.pay import charge\n\n\n"
+    repo.write({"tests/test_total.py": head + _GONE}).commit()
+    repo.write({"tests/test_total.py": head + _CASES + _AMOUNTS})
+    for _ in range(2):  # the second run reads the cache
+        assert not findings_for(repo.check(use_cache=True), "WC403")
+    cache = _cache_path(repo.root)
+    saved = json.loads(cache.read_text(encoding="utf-8"))
+    saved["schema"] = 50  # the parser did not count cases yet
+    for module in saved["files"].values():
+        for symbol in module["symbols"].values():
+            symbol.pop("param_cases", None)
+    cache.write_text(json.dumps(saved), encoding="utf-8")
+    assert not findings_for(repo.check(use_cache=True), "WC403")

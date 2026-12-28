@@ -10,7 +10,7 @@ from collections.abc import Iterator
 from pathlib import PurePosixPath
 
 from ..deps import _NEWER_STDLIB
-from ..gitdiff import ChangeSet, decode_text
+from ..gitdiff import ChangeSet, decode_source, decode_text
 from ..model import Finding, HiddenUse, ImportRef, Module, NameUse, Severity
 from . import CheckContext, bound_spec, close_matches, did_you_mean, finding, signature_hint
 
@@ -35,6 +35,18 @@ _BUILTIN_NAMES = set(dir(builtins)) | {
     "reveal_type",
     "reveal_locals",
 }
+
+_DATABRICKS_NAMES = frozenset(
+    {
+        "spark",
+        "sc",
+        "dbutils",
+        "display",
+        "displayHTML",
+        "sqlContext",
+        "table",
+    }
+)
 
 # Modules that Python itself removed: (first version without it, what to use instead).
 _REMOVED_STDLIB = {
@@ -68,6 +80,10 @@ _REMOVED_STDLIB = {
     "uu": ("3.13", "`base64`"),
     "xdrlib": ("3.13", ""),
 }
+
+# These names are intentional in practice: CPython's test package and the
+# standard-library module that prints the Zen of Python.
+_STDLIB_SHADOW_SKIP = frozenset({"test", "this"})
 
 
 def _public_names(m: Module) -> set[str]:
@@ -398,7 +414,7 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
             )
 
         for patch in m.patch_targets:
-            if patch.in_try or not ctx.is_new_line(m, patch.line):
+            if patch.receiver or patch.in_try or not ctx.is_new_line(m, patch.line):
                 continue
             problem = _missing_patch_target(ctx, patch.target)
             if problem is not None:
@@ -406,7 +422,46 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
                 yield finding("WC101", Severity.ERROR, m, patch.line, message, hint, missing)
 
 
-def _missing_patch_target(ctx: CheckContext, target: str) -> tuple[str, str, str] | None:
+def stdlib_module_shadowing(ctx: CheckContext) -> Iterator[Finding]:
+    """WC101: a new source-root module must not shadow a standard-library module."""
+    for m in ctx.changed_modules(importable_only=True):
+        # Only a genuinely new file can introduce a new import-name collision.
+        if m.path not in ctx.base_modules or ctx.base_modules[m.path] is not None:
+            continue
+
+        path = PurePosixPath(m.path)
+        if path.name == "__init__.py":
+            # A top-level package such as json/__init__.py is also a module.
+            name = path.parent.name
+            source_root = path.parent.parent.as_posix()
+        else:
+            name = path.stem
+            source_root = path.parent.as_posix()
+
+        if source_root not in ctx.index.source_roots or m.name != name:
+            continue
+        if name not in sys.stdlib_module_names or name in _STDLIB_SHADOW_SKIP:
+            continue
+
+        yield finding(
+            "WC101",
+            Severity.WARNING,
+            m,
+            1,
+            f"new project module `{name}` shadows a Python standard-library module of the same name",
+            f"Rename this module (for example, `{name}_helpers.py`). A package-local module such as "
+            f"`app/{name}.py` is imported as `app.{name}` and does not cause this top-level collision.",
+            name,
+        )
+
+
+def wc101(ctx: CheckContext) -> Iterator[Finding]:
+    # WC101 fits: this is an import-resolution collision, not a third-party dependency issue (WC102).
+    yield from unresolved_imports(ctx)
+    yield from stdlib_module_shadowing(ctx)
+
+
+def _missing_patch_target(ctx: CheckContext, target: str, *, allow_builtin: bool = True) -> tuple[str, str, str] | None:
     """(message, hint, missing name) for a `mock.patch` target that does not exist; None if it does or may.
 
     Follows the name one part at a time, through packages, modules, re-exports and classes, and
@@ -430,7 +485,7 @@ def _missing_patch_target(ctx: CheckContext, target: str) -> tuple[str, str, str
             hint = did_you_mean(part, _children(ctx, where)) or "Run `wirecheck map` to see the modules."
             message = f"`{part}` does not exist in `{where}`" if last else f"`{full}` is not a module in this project"
             return message, hint, full
-        if last and hasattr(builtins, part):
+        if last and allow_builtin and hasattr(builtins, part):
             return None  # `patch("app.store.open")` works: mock creates the names of builtins
         ref = idx.resolve_local(mod, part)
         if is_module:
@@ -691,16 +746,33 @@ def unresolved_module_attributes(ctx: CheckContext) -> Iterator[Finding]:
 _NAME_INJECTORS = {"builtins", "modules", "f_globals", "global_enum", "_convert_"}
 
 
+def _is_databricks_notebook(ctx: CheckContext, m: Module) -> bool:
+    """Whether the module starts with `# Databricks notebook source`."""
+    source = ctx.changes.current_sources.get(m.path) if ctx.changes.staged else None
+    if source is None:
+        if ctx.changes.root is None:
+            return False
+        try:
+            source = decode_source((ctx.changes.root / m.path).read_bytes())
+        except OSError:
+            return False
+    first_line = source.partition("\n")[0].rstrip("\r ")
+    return first_line == "# Databricks notebook source"
+
+
 def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
     """WC104: names read in new code that no scope visible from the line binds."""
     all_names: set[str] | None = None
     for m in ctx.changed_modules():
         if m.has_star_import or {"globals", "locals", "exec", "vars", "eval"} & m.referenced_names:
             continue
-        known = m.bound_names | _BUILTIN_NAMES | {"_"}  # `_` is installed as a builtin by gettext.install()
+        builtins_ = _BUILTIN_NAMES | {"_"}  # `_` is installed as a builtin by gettext.install()
+        if _is_databricks_notebook(ctx, m):
+            builtins_ = builtins_ | _DATABRICKS_NAMES
+        known = m.bound_names | builtins_
         loads: list[NameUse | HiddenUse] = [u for u in m.name_loads if u.name not in known]
         if not _NAME_INJECTORS & m.referenced_names:
-            loads += [u for u in m.hidden_loads if u.name not in _BUILTIN_NAMES and u.name != "_"]
+            loads += [u for u in m.hidden_loads if u.name not in builtins_]
         reported: set[str] = set()
         for use in loads:
             if use.name in reported or not ctx.is_new_line(m, use.line):
@@ -731,16 +803,52 @@ def undefined_names(ctx: CheckContext) -> Iterator[Finding]:
                 did_you_mean(use.name, all_names | m.bound_names) or "Import it, define it, or fix the name.",
                 use.name,
             )
+        for early in m.early_loads:
+            if early.name in reported or not ctx.is_new_line(m, early.line):
+                continue
+            if (early.name, early.line) in m.nameerror_guarded:
+                continue
+            reported.add(early.name)
+            yield finding(
+                "WC104",
+                Severity.ERROR,
+                m,
+                early.line,
+                f"`{early.name}` is read here, before the line that gives it a value",
+                f"`{early.name}` is a local of this function and the first line that sets it is "
+                f"line {early.bound_line}, so this line always raises `UnboundLocalError`. Move that assignment "
+                f"above this line, or give `{early.name}` a value before reading it.",
+                early.name,
+            )
 
 
 def unknown_members(ctx: CheckContext) -> Iterator[Finding]:
     """WC105: `self.x` / `obj.x` / `self.dep.x` / `super().x` where the project class has no such member.
 
-    Also `obj.x = ...` where `x` is a property with no setter.
+    Also setterless properties and missing names in `patch.object` or `monkeypatch.setattr`.
     """
     idx = ctx.index
     foreign = idx.foreign_attr_stores
     for m in ctx.changed_modules():
+        for patch in m.patch_targets:
+            if not patch.receiver or patch.in_try or not ctx.is_new_line(m, patch.line):
+                continue
+            ref = idx.resolve_dotted(m, patch.receiver)
+            if ref is None or not patch.target.isidentifier() or ctx.deps.is_external(ref.fq.split(".")[0]):
+                continue
+            if ref.kind == "class":
+                problem = _missing_class_member(ctx, ref.fq, patch.target)
+            elif ref.kind == "module":
+                package, _, name = ref.fq.rpartition(".")
+                if package and _package_rebinds(ctx, package, name):
+                    continue
+                problem = _missing_patch_target(ctx, f"{ref.fq}.{patch.target}", allow_builtin=not patch.is_setattr)
+            else:
+                continue
+            if problem is not None:
+                message, hint, missing = problem
+                yield finding("WC105", Severity.ERROR, m, patch.line, message, hint, missing)
+
         reported: set[tuple[str, str]] = set()
         for acc in m.member_accesses:
             if not ctx.is_new_line(m, acc.line) or acc.attr.startswith("__"):
@@ -848,7 +956,7 @@ def _unknown_member_finding(ctx: CheckContext, m: Module, receiver: str, attr: s
 
 RULES = {
     "WC100": syntax_errors,
-    "WC101": unresolved_imports,
+    "WC101": wc101,
     "WC102": unknown_packages,
     "WC103": unresolved_module_attributes,
     "WC104": undefined_names,

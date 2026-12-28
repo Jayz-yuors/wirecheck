@@ -7,7 +7,7 @@ import re
 import shlex
 import tomllib
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from pathlib import PurePosixPath
 
 from .. import pyfacts
@@ -321,17 +321,30 @@ def _test_symbols(m: Module | None) -> dict[str, Symbol]:
     return {q: s for q, s in m.symbols.items() if s.test_asserts >= 0}
 
 
-def _renamed_test(ctx: CheckContext, m: Module, old: Symbol) -> bool:
+def _renamed_test(ctx: CheckContext, m: Module, old: Symbol, ignore: Collection[str] = ()) -> bool:
     """A deleted test that reappears under an extended or shortened name in the same file."""
     kept = []  # one test may be split into several
     for new in ctx.new_symbols(m):
-        if new.test_asserts < 0:
+        if new.test_asserts < 0 or new.qualname in ignore:
             continue
         if old.body_hash and old.body_hash == new.body_hash:
             return True
         if old.name.startswith(new.name) or new.name.startswith(old.name):
             kept.append(new.test_asserts)
     return bool(kept) and sum(kept) >= old.test_asserts
+
+
+def _became_cases(ctx: CheckContext, m: Module, gone: list[Symbol]) -> bool:
+    """The new parametrized tests in the file write out at least one case for each deleted test."""
+    old_skips = set.intersection(*(set(s.test_skips) for s in gone))
+    cases = {
+        s.qualname: s.param_cases
+        for s in ctx.new_symbols(m)
+        if s.param_cases and s.test_asserts > 0 and old_skips.issuperset(s.test_skips) and _may_be_collected(m, s)
+    }
+    # A test that was only renamed to another test needs no case; a parametrized one needs all of its own.
+    needed = sum(max(1, old.param_cases) for old in gone if not _renamed_test(ctx, m, old, ignore=cases))
+    return sum(cases.values()) >= needed
 
 
 def _renamed_to_non_test(ctx: CheckContext, m: Module, old: Symbol) -> Symbol | None:
@@ -873,6 +886,7 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                 )
         if base is None:
             continue
+        gone = []
         for qual, old in before.items():
             new = after.get(qual)
             if new is None:
@@ -891,16 +905,8 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                             qual,
                         )
                     continue
-                if qual not in m.symbols and old.name not in moved and not _renamed_test(ctx, m, old):
-                    yield finding(
-                        "WC403",
-                        deletion,
-                        m,
-                        1,
-                        f"test `{qual}` was deleted",
-                        "Restore the test, or justify its removal.",
-                        qual,
-                    )
+                if qual not in m.symbols and old.name not in moved:
+                    gone.append(old)
                 continue
             # A skip that is now inside an `if` runs less often than before, so it is not new.
             added_skips = [
@@ -940,6 +946,18 @@ def weakened_tests(ctx: CheckContext) -> Iterator[Finding]:
                     f"test `{qual}` lost assertions ({old.test_asserts} -> {new.test_asserts})",
                     "Keep the assertions; change the code, not the test, unless the spec changed.",
                     qual,
+                )
+        lost = [old for old in gone if not _renamed_test(ctx, m, old)]
+        if lost and not _became_cases(ctx, m, gone):
+            for old in lost:
+                yield finding(
+                    "WC403",
+                    deletion,
+                    m,
+                    1,
+                    f"test `{old.qualname}` was deleted",
+                    "Restore the test, or justify its removal.",
+                    old.qualname,
                 )
 
 
