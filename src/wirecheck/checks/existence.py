@@ -69,6 +69,10 @@ _REMOVED_STDLIB = {
     "xdrlib": ("3.13", ""),
 }
 
+# These names are intentional in practice: CPython's test package and the
+# standard-library module that prints the Zen of Python.
+_STDLIB_SHADOW_SKIP = frozenset({"test", "this"})
+
 
 def _public_names(m: Module) -> set[str]:
     return {n for n in (set(m.symbols) | m.top_bound) if "." not in n}
@@ -348,6 +352,45 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
             if problem is not None:
                 message, hint, missing = problem
                 yield finding("WC101", Severity.ERROR, m, patch.line, message, hint, missing)
+
+
+def stdlib_module_shadowing(ctx: CheckContext) -> Iterator[Finding]:
+    """WC101: a new source-root module must not shadow a standard-library module."""
+    for m in ctx.changed_modules(importable_only=True):
+        # Only a genuinely new file can introduce a new import-name collision.
+        if m.path not in ctx.base_modules or ctx.base_modules[m.path] is not None:
+            continue
+
+        path = PurePosixPath(m.path)
+        if path.name == "__init__.py":
+            # A top-level package such as json/__init__.py is also a module.
+            name = path.parent.name
+            source_root = path.parent.parent.as_posix()
+        else:
+            name = path.stem
+            source_root = path.parent.as_posix()
+
+        if source_root not in ctx.index.source_roots or m.name != name:
+            continue
+        if name not in sys.stdlib_module_names or name in _STDLIB_SHADOW_SKIP:
+            continue
+
+        yield finding(
+            "WC101",
+            Severity.WARNING,
+            m,
+            1,
+            f"new project module `{name}` shadows a Python standard-library module of the same name",
+            f"Rename this module (for example, `{name}_helpers.py`). A package-local module such as "
+            f"`app/{name}.py` is imported as `app.{name}` and does not cause this top-level collision.",
+            name,
+        )
+
+
+def wc101(ctx: CheckContext) -> Iterator[Finding]:
+    # WC101 fits: this is an import-resolution collision, not a third-party dependency issue (WC102).
+    yield from unresolved_imports(ctx)
+    yield from stdlib_module_shadowing(ctx)
 
 
 def _missing_patch_target(ctx: CheckContext, target: str) -> tuple[str, str, str] | None:
@@ -792,7 +835,7 @@ def _unknown_member_finding(ctx: CheckContext, m: Module, receiver: str, attr: s
 
 RULES = {
     "WC100": syntax_errors,
-    "WC101": unresolved_imports,
+    "WC101": wc101,
     "WC102": unknown_packages,
     "WC103": unresolved_module_attributes,
     "WC104": undefined_names,

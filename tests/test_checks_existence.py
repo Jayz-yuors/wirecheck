@@ -52,6 +52,54 @@ def repo(tmp_path):
 
 
 # WC101 ------------------------------------------------------------------------------
+@pytest.mark.parametrize("name", ["json", "logging", "random"])
+def test_wc101_new_stdlib_module_at_repository_root(repo, name):
+    repo.write({f"{name}.py": "VALUE = 1\n"})
+
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.path == f"{name}.py"
+    assert f.severity.value == "warning"
+    assert name in f.message
+
+
+def test_wc101_new_stdlib_module_at_detected_src_root(repo):
+    repo.write(
+        {
+            "src/app/__init__.py": "",
+            "src/random.py": "VALUE = 1\n",
+        }
+    )
+
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.path == "src/random.py"
+    assert "random" in f.message
+
+
+def test_wc101_new_stdlib_package_at_source_root(repo):
+    repo.write({"json/__init__.py": "VALUE = 1\n"})
+
+    (f,) = findings_for(repo.check(), "WC101")
+    assert f.path == "json/__init__.py"
+    assert "json" in f.message
+
+
+def test_wc101_silent_for_stdlib_named_module_inside_package(repo):
+    repo.write({"app/json.py": "VALUE = 1\n"})
+    assert not findings_for(repo.check(), "WC101")
+
+
+@pytest.mark.parametrize("name", ["test", "this"])
+def test_wc101_silent_for_intentionally_harmless_stdlib_names(repo, name):
+    repo.write({f"{name}.py": "VALUE = 1\n"})
+    assert not findings_for(repo.check(), "WC101")
+
+
+def test_wc101_silent_when_stdlib_named_module_is_only_modified(repo):
+    repo.write({"json.py": "VALUE = 1\n"}).commit("existing module")
+    repo.write({"json.py": "VALUE = 2\n"})
+    assert not findings_for(repo.check(), "WC101")
+
+
 def test_wc101_import_of_missing_name(repo):
     repo.write({"app/api.py": "from app.users import fetch_user\n\nfetch_user(1)\n"})
     (f,) = findings_for(repo.check(), "WC101")
