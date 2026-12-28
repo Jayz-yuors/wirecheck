@@ -700,6 +700,80 @@ def test_wc104_other_handlers_do_not_guard_a_name(repo, handler):
     assert "`misspeled`" in f.message
 
 
+def test_wc104_read_before_the_line_that_sets_the_local(repo):
+    repo.write({"app/api.py": "def total():\n    print(price)\n    price = 3\n    return price\n"})
+    (f,) = findings_for(repo.check(), "WC104")
+    assert "`price` is read here, before the line that gives it a value" in f.message
+    assert "line 3" in f.hint
+
+
+def test_wc104_walrus_in_a_condition_binds_before_the_line_above_it(repo):
+    repo.write(
+        {
+            "app/x.py": "import re\n\n\ndef f(s):\n    return (\n        m.group(1)\n"
+            "        if (m := re.match('a', s))\n        else None\n    )\n"
+        }
+    )
+    assert not findings_for(repo.check(), "WC104")
+
+
+def test_wc104_read_before_a_conditional_assignment(repo):
+    repo.write(
+        {
+            "app/api.py": """
+                def total(flag):
+                    print(price)
+                    if flag:
+                        price = 3
+                    return price
+            """
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC104")
+    assert "`price` is read here" in f.message
+    assert "line 4" in f.hint
+
+
+def test_wc104_one_finding_for_a_name_read_twice_before_its_local(repo):
+    repo.write(
+        {"app/api.py": "def total():\n    first = price\n    second = price\n    price = 3\n    return first, second\n"}
+    )
+    (f,) = findings_for(repo.check(), "WC104")
+    assert "`price` is read here" in f.message
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "def total():\n    price = 3\n    return price\n",
+        "def total(items):\n    for item in items:\n        print(price)\n        price = item\n",
+        "def total():\n    try:\n        print(price)\n        price = 3\n    except OSError:\n        pass\n",
+        "def total():\n    def show():\n        return price\n    price = 3\n    return show\n",
+        "def total(price):\n    print(price)\n    price = 3\n    return price\n",
+        "PRICE = 0\n\n\ndef total():\n    print(PRICE)\n    global PRICE\n    PRICE = 3\n",
+        "print(price)\nprice = 3\n",
+        "def total():\n    try:\n        return price\n    except NameError:\n        price = 3\n    return price\n",
+        "def outer():\n    price = 1\n\n    def inner():\n        return price\n    return inner\n",
+        "def total(items):\n    return [price for price in items]\n",
+    ],
+    ids=[
+        "assigned first",
+        "assigned in a loop",
+        "read inside a try",
+        "read in a nested function",
+        "parameter",
+        "global name",
+        "module level",
+        "guarded by except NameError",
+        "local of the enclosing function",
+        "comprehension variable",
+    ],
+)
+def test_wc104_silent_when_a_local_binding_may_already_hold_the_name(repo, source):
+    repo.write({"app/api.py": source})
+    assert not findings_for(repo.check(), "WC104")
+
+
 # A name that a function binds itself is not the module of that name.
 @pytest.mark.parametrize(
     "body",
@@ -805,6 +879,86 @@ def test_wc105_contextlib_suppress_builtins_attribute_error(repo):
 
 
 # WC105 ------------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("call", "missing", "suggestion"),
+    [
+        ('monkeypatch.setattr(store, "svae", fake)', "svae", "save"),
+        ('patch.object(Client, "gett")', "gett", "get"),
+        ('monkeypatch.setattr(store.Client, "pign", fake, raising=True)', "pign", "ping"),
+        ('mock.patch.object(store, "svae", create=False)', "svae", "save"),
+    ],
+)
+def test_wc105_missing_patch_attribute(repo, call, missing, suggestion):
+    repo.write(PATCHED).commit("modules")
+    repo.write(
+        {
+            "tests/test_store.py": f"""
+        from unittest import mock
+        from unittest.mock import patch
+        from app import store
+        from app.store import Client
+
+        def test_store(monkeypatch, fake):
+            {call}
+    """
+        }
+    )
+    result = repo.check()
+    (f,) = findings_for(result, "WC105")
+    assert missing in f.message
+    assert suggestion in f.hint
+    assert not findings_for(result, "WC101")
+
+
+def test_wc105_patch_alias_only_on_new_lines_and_from_cache(repo):
+    old = 'from unittest.mock import patch as p\nimport app.store as db\np.object(db, "old")\n'
+    repo.write(PATCHED).write({"tests/test_store.py": old}).commit("existing patch")
+    repo.write({"tests/test_store.py": old + 'p.object(db,\n    "svae")\n'})
+    for _ in range(2):
+        (f,) = findings_for(repo.check(use_cache=True), "WC105")
+        assert f.line == 5 and "save" in f.hint
+
+
+def test_wc105_silent_for_valid_or_uncertain_patch_attributes(repo):
+    repo.write(PATCHED).commit("modules")
+    repo.write(
+        {
+            "tests/test_store.py": """
+        from unittest.mock import patch
+        import os
+        import pytest
+        from app import store, lazy, Net
+        from app.store import Client
+
+        def test_store(monkeypatch, fake, flag, options, name):
+            monkeypatch.setattr(store, "save", fake)
+            patch.object(Client, "ping")
+            monkeypatch.setattr(store, "svae", fake, raising=False)
+            monkeypatch.setattr(Client, "gett", fake, False)
+            patch.object(Client, "gett", create=True)
+            patch.object(store, "svae", fake, None, True)
+            patch.object(store, "svae", create=flag)
+            monkeypatch.setattr(store, "svae", fake, raising=flag)
+            patch.object(Client, "gett", **options)
+            monkeypatch.setattr(store, name, fake)
+            patch.object(Client, f"get{name}")
+            patch.object(store.client, "gett")
+            patch.object(os, "svae")
+            patch.object(lazy, "svae")
+            patch.object(store, "open")
+            patch.object(Net, "make")  # package exports the class, not the module
+            with pytest.raises(AttributeError):
+                patch.object(Client, "gett")
+
+        def test_shadowed(store, patch, monkeypatch, fake):
+            monkeypatch.setattr(store, "svae", fake)
+            patch.object(Client, "gett")
+    """
+        }
+    )
+    assert not findings_for(repo.check(), "WC105")
+
+
 def test_wc105_hallucinated_method_on_typed_attribute(repo):
     repo.write(
         {
@@ -1186,3 +1340,38 @@ def test_wc105_after_super_is_silent_when_the_name_exists_or_cannot_be_known(rep
     extra = "class Extra:\n    def totl(self):\n        return 1\n"
     repo.write({"app/cart.py": f"import ext\n\n\n{SUPER_CART}\n\n{extra}\n\n{code}"})
     assert not findings_for(repo.check(), "WC105")
+
+
+def test_wc104_databricks_notebook_globals_are_silent(repo):
+    repo.write(
+        {
+            "app/nb.py": (
+                "# Databricks notebook source\n"
+                'df = spark.table("orders")\n'
+                "display(df)\n"
+                'displayHTML("<b>ok</b>")\n'
+                "sc.version\n"
+                "dbutils.fs.ls('/')\n"
+                'sqlContext.sql("SELECT 1")\n'
+                'table("orders")\n'
+                "nope()\n"
+            )
+        }
+    )
+    (f,) = findings_for(repo.check(), "WC104")
+    assert f.symbol == "nope"
+
+
+@pytest.mark.parametrize(
+    "code",
+    [
+        'df = spark.table("orders")\ndisplay(df)\n',
+        '# Databricks notebook\ndf = spark.table("orders")\ndisplay(df)\n',
+        'x = 1\n# Databricks notebook source\ndf = spark.table("orders")\n',
+    ],
+    ids=["no-header", "partial-header", "header-on-line-2"],
+)
+def test_wc104_databricks_near_misses_still_report(repo, code):
+    repo.write({"app/nb.py": code})
+    symbols = {f.symbol for f in findings_for(repo.check(), "WC104")}
+    assert "spark" in symbols
