@@ -1434,6 +1434,8 @@ def test_wc101_silent_for_plain_module_import_cycle(repo):
     )
 
     assert not [f for f in findings_for(repo.check(), "WC101") if "circular" in f.message.lower()]
+
+
 def test_wc104_databricks_notebook_globals_are_silent(repo):
     repo.write(
         {
