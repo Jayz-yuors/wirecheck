@@ -1234,6 +1234,7 @@ def parse_module(source: str, path: str, name: str, is_test: bool = False) -> Mo
     collector._docstring_markers(tree)
     for stmt in tree.body:
         collector.visit(stmt)
+    mod.top_bound_lines = dict(collector.module_scope.binds)
     mod.hidden_loads = [
         HiddenUse(use.name, use.line, collector.bound_lines[use.name])
         for use, scope in collector.scoped_loads

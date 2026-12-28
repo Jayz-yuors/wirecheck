@@ -259,41 +259,48 @@ def unknowable_module(ctx: CheckContext, dotted: str) -> bool:
     return ctx.index.is_ignored(_candidate_paths(ctx, dotted))  # generated code such as protobuf or schema classes
 
 
-def _top_level_import_path(ctx: CheckContext, start: str, goal: str) -> list[str] | None:
-    """Find a path of top-level `from module import name` dependencies.
+def _top_level_import_path(ctx: CheckContext, start: str, goal: str) -> tuple[list[str], int] | None:
+    """Find a top-level from-import path and the first import line on that path.
 
-    Function-local, TYPE_CHECKING, try-guarded and star imports are excluded
-    because they do not establish the same eager import dependency.
+    When an imported name is itself a project submodule, follow that submodule
+    rather than treating the import as a dependency on its parent package.
     """
     if start == goal:
-        return [start]
+        return [start], 0
 
-    graph: dict[str, set[str]] = {}
+    graph: dict[str, list[tuple[str, int]]] = {}
 
     for module in (*ctx.index.by_path.values(), *ctx.index.scripts.values()):
         for imp in module.imports:
             if imp.in_function or imp.type_checking or imp.in_try or imp.is_star or imp.name is None or not imp.module:
                 continue
 
-            target = ctx.index.resolve(imp.module)
+            target = None
+            if imp.name:
+                target = ctx.index.resolve(f"{imp.module}.{imp.name}")
+            if target is None:
+                target = ctx.index.resolve(imp.module)
             if target is None:
                 continue
 
-            graph.setdefault(module.name, set()).add(target.name)
+            graph.setdefault(module.name, []).append((target.name, imp.line))
 
-    queue: list[tuple[str, list[str]]] = [(start, [start])]
-    visited = {start}
+    queue: list[tuple[str, list[str], int | None]] = [(start, [start], None)]
+    visited: set[tuple[str, int | None]] = set()
 
     while queue:
-        current, path = queue.pop(0)
+        current, path, first_line = queue.pop(0)
+        state = (current, first_line)
+        if state in visited:
+            continue
+        visited.add(state)
 
-        for dependency in graph.get(current, set()):
+        for dependency, line in graph.get(current, []):
+            edge_line = first_line if first_line is not None else line
             if dependency == goal:
-                return [*path, dependency]
+                return [*path, dependency], edge_line
 
-            if dependency not in visited:
-                visited.add(dependency)
-                queue.append((dependency, [*path, dependency]))
+            queue.append((dependency, [*path, dependency], edge_line))
 
     return None
 
@@ -309,8 +316,12 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
             if imp.name is not None and not imp.is_star and not imp.in_function and not imp.type_checking:
                 target = idx.resolve(imp.module)
                 if target is not None:
-                    path = _top_level_import_path(ctx, target.name, m.name)
-                    if path is not None:
+                    cycle = _top_level_import_path(ctx, target.name, m.name)
+                    if cycle is not None:
+                        path, first_import_line = cycle
+                        bound_line = target.top_bound_lines.get(imp.name, 0)
+                        if bound_line and bound_line < first_import_line:
+                            continue
                         route = " -> ".join(path)
                         yield finding(
                             "WC101",

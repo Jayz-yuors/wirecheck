@@ -275,6 +275,7 @@ class Module:
     hidden_loads: list[HiddenUse] = field(default_factory=list)
     early_loads: list[EarlyUse] = field(default_factory=list)  # read before every binding of the same function
     top_bound: set[str] = field(default_factory=set)  # names bound at module level
+    top_bound_lines: dict[str, int] = field(default_factory=dict)  # first module-level binding line
     # Every identifier read (names and attrs), except a module-level function that names itself in its own body.
     referenced_names: set[str] = field(default_factory=set)
     string_refs: set[str] = field(default_factory=set)  # identifiers mentioned inside string constants

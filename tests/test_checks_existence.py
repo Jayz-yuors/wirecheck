@@ -1436,6 +1436,43 @@ def test_wc101_silent_for_plain_module_import_cycle(repo):
     assert not [f for f in findings_for(repo.check(), "WC101") if "circular" in f.message.lower()]
 
 
+def test_wc101_treats_from_imported_submodule_as_module_dependency(repo):
+    repo.write(
+        {
+            "app/__init__.py": "from app.a import h\\n",
+            "app/a.py": "def h(): ...\\n",
+        }
+    ).commit("existing package import")
+
+    repo.write(
+        {
+            "app/a.py": "from app import utils\\n\\ndef h(): ...\\n",
+            "app/utils.py": "VALUE = 1\\n",
+        }
+    )
+
+    circular = [f for f in findings_for(repo.check(), "WC101") if "circular" in f.message.lower()]
+    assert not circular
+
+
+def test_wc101_silent_when_requested_package_name_precedes_cycle(repo):
+    repo.write(
+        {
+            "app/__init__.py": '__version__ = "1"\\nfrom app.a import h\\n',
+            "app/a.py": "def h(): ...\\n",
+        }
+    ).commit("existing package initialization")
+
+    repo.write(
+        {
+            "app/a.py": "from app import __version__\\n\\ndef h(): ...\\n",
+        }
+    )
+
+    circular = [f for f in findings_for(repo.check(), "WC101") if "circular" in f.message.lower()]
+    assert not circular
+
+
 def test_wc104_databricks_notebook_globals_are_silent(repo):
     repo.write(
         {
