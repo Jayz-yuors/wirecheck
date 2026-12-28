@@ -141,13 +141,16 @@ def cmd_check(args: argparse.Namespace) -> int:
     if paths is not None and args.root is None:
         root_path = root.resolve()
         cwd = Path.cwd().resolve()
+
         for i, arg in enumerate(args.paths):
             requested = Path(arg)
             if requested.is_absolute():
                 continue
 
-            current_path = (cwd / requested).absolute()
-            selected_path = current_path if current_path.exists() else (root_path / requested).absolute()
+            current_path = Path(os.path.normpath(cwd / requested))
+            root_fallback = Path(os.path.normpath(root_path / requested))
+            selected_path = current_path if current_path.exists() else root_fallback
+
             if selected_path.is_relative_to(root_path):
                 paths[i] = selected_path.relative_to(root_path).as_posix()
     if args.staged and args.base:

@@ -485,6 +485,26 @@ def test_check_paths_resolve_from_current_directory_first(project, fake_engine, 
     assert fake_engine.calls[-1]["paths"] == ["pay.py"]
 
 
+def test_check_paths_normalize_parent_directory_from_current_directory(project, monkeypatch, capsys):
+    parent_file = project / "other.py"
+    parent_file.write_text("def broken(:\n")
+
+    current_dir = project / "app"
+    monkeypatch.chdir(current_dir)
+
+    # A file reached through .. must be checked.
+    assert cli.main(["check", "../other.py"]) == 1
+    output = capsys.readouterr().out
+    assert "WC100" in output
+    assert "other.py" in output
+
+    # The parent directory itself must also be normalized and checked.
+    assert cli.main(["check", ".."]) == 1
+    output = capsys.readouterr().out
+    assert "WC100" in output
+    assert "other.py" in output
+
+
 def test_check_path_validation(project, capsys, tmp_path_factory):
     (project / "old_dir").mkdir()
     (project / "old_dir" / "gone.py").write_text("VALUE = 1\n")
