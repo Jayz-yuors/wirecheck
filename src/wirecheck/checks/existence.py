@@ -371,23 +371,16 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
                     if cycle is not None:
                         path, edges = cycle
 
-                        # Every return-path edge imports a name from its
-                        # destination. That name must be bound before the
-                        # destination executes its next import in this cycle.
-                        # Do not check the candidate edge's requested name:
-                        # it is resolved after the target finishes loading.
-                        safe = True
-                        for i, (destination, imported_name, _line) in enumerate(edges):
-                            if imported_name is None:
-                                continue
-                            next_line = edges[i + 1][2] if i + 1 < len(edges) else imp.line
-                            destination_module = idx.resolve(destination)
-                            if destination_module is None:
-                                safe = False
-                                break
-                            bound_line = destination_module.top_bound_lines.get(imported_name, 0)
-                            if not bound_line or bound_line >= next_line:
-                                safe = False
+                        # The circle loads when it can start at some module that has bound the
+                        # requested name before its own import in the circle. Which module comes
+                        # first is not known, so report only when no start works.
+                        ring = [(target.name, imp.name, imp.line), *edges]
+                        safe = False
+                        for i, (destination, imported_name, _line) in enumerate(ring):
+                            loaded = idx.resolve(destination)
+                            bound_line = loaded.top_bound_lines.get(imported_name, 0) if loaded else 0
+                            if imported_name is None or 0 < bound_line < ring[(i + 1) % len(ring)][2]:
+                                safe = True
                                 break
 
                         if safe:

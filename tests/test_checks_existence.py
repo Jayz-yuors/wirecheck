@@ -1877,3 +1877,17 @@ def test_wc102_reports_near_miss_for_host_supplied_module(repo):
     repo.write({"app/api.py": "import bpy_helper\n"})
     (f,) = findings_for(repo.check(), "WC102")
     assert "bpy_helper" in f.message
+
+
+def test_wc101_circular_import_silent_when_one_start_works(repo):
+    # `compat` binds `Wrapper` before it imports `console`, so the circle loads when `compat` comes first.
+    repo.write(
+        {
+            "app/compat.py": "class Wrapper: ...\n\n\nfrom app.console import stream\n",
+            "app/console.py": "from app.compat import Wrapper\n\n\ndef stream(): ...\n",
+        }
+    )
+    assert not findings_for(repo.check(), "WC101")
+
+    repo.write({"app/compat.py": "from app.console import stream\n\n\nclass Wrapper: ...\n"})
+    assert findings_for(repo.check(), "WC101")
