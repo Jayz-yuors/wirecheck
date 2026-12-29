@@ -25,6 +25,8 @@
 **Catches more**
 - WC104 reports a local variable that is read above every line that sets it, so it raises
   `UnboundLocalError` (#411).
+- WC503 reports a new `except Exception` or `except BaseException` that does nothing (`pass`, `...` or `continue`),
+  unless the project does this often (#410).
 - WC401 warns when the real body of an existing function became a single `return` of a constant, such as
   `return True` (#106).
 

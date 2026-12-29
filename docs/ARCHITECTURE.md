@@ -161,7 +161,7 @@ Each mined contract has `(value, support, confidence)` and is enforced only abov
 * registration hubs (a module that imports at least 80% of its sibling modules),
 * co-change rules from history,
 * test pairing (`x.py` ↔ `test_x.py`),
-* logging vs `print`, bare `except`, import style, naming per kind, docstrings, type hints.
+* logging vs `print`, bare `except`, ignored errors, import style, naming per kind, docstrings, type hints.
 
 `wirecheck contracts` prints all of them with their evidence.
 
@@ -213,7 +213,7 @@ Each mined contract has `(value, support, confidence)` and is enforced only abov
 | --- | --- | --- |
 | WC501 naming-drift | warning | a new name breaks the mined naming style for its kind |
 | WC502 print-in-logging-codebase | warning | new `print()` in library code of a project that logs |
-| WC503 bare-except-drift | warning | new bare `except:` where the project avoids them |
+| WC503 bare-except-drift | warning | new bare `except:`, or broad `except` that does nothing, where the project avoids them |
 | WC504 import-style-drift | info | relative vs absolute import against the project's habit |
 | WC505 missing-test | warning | a new module without its paired test where the project pairs them |
 | WC506 docstring-drift | off | new public function without a docstring where the project documents |

@@ -52,6 +52,19 @@ def _names_name_error(node: ast.expr | None) -> bool:
     return any(pyfacts.dotted(e) in ("NameError", "builtins.NameError") for e in elts if e is not None)
 
 
+def _names_every_error(node: ast.expr | None) -> bool:
+    """`Exception` or `BaseException`, alone or in a tuple: the other names in the tuple add nothing."""
+    elts = node.elts if isinstance(node, ast.Tuple) else [node]
+    return any(pyfacts.dotted(e).removeprefix("builtins.") in ("Exception", "BaseException") for e in elts)
+
+
+def _does_nothing(stmt: ast.stmt) -> bool:
+    """`pass`, `continue` or `...`."""
+    return isinstance(stmt, (ast.Pass, ast.Continue)) or (
+        isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and stmt.value.value is Ellipsis
+    )
+
+
 _NOQA_MAP = {"F821": "WC104", "F822": "WC104"}
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{2,}")
 _DYNAMIC_IMPORT_CALLS = {
@@ -907,6 +920,9 @@ class _Collector(ast.NodeVisitor):
         reraises = isinstance(last, ast.Raise) and last.exc is None
         if node.type is None and not reraises:
             self.mod.bare_excepts.append(node.lineno)
+        self.mod.has_except = True
+        if _names_every_error(node.type) and all(_does_nothing(stmt) for stmt in node.body):
+            self.mod.swallowed_excepts.append(node.lineno)
         if node.type is not None:
             self.visit(node.type)
         outer_scope = self.scope
