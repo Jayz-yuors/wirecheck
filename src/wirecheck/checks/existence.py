@@ -280,57 +280,71 @@ def unknowable_module(ctx: CheckContext, dotted: str) -> bool:
     return ctx.index.is_ignored(_candidate_paths(ctx, dotted))  # generated code such as protobuf or schema classes
 
 
-def _top_level_import_graph(ctx: CheckContext) -> dict[str, list[tuple[str, int]]]:
-    """Build the graph of unconditional top-level from-import dependencies."""
-    graph: dict[str, list[tuple[str, int]]] = {}
+def _top_level_import_graph(
+    ctx: CheckContext,
+) -> dict[str, list[tuple[str, str | None, int]]]:
+    """Build unconditional top-level from-import dependencies."""
+    graph: dict[str, list[tuple[str, str | None, int]]] = {}
 
     for module in (*ctx.index.by_path.values(), *ctx.index.scripts.values()):
         for imp in module.imports:
-            if imp.in_function or imp.type_checking or imp.in_try or imp.is_star or imp.name is None or not imp.module:
+            if (
+                imp.in_function
+                or imp.in_main
+                or imp.type_checking
+                or imp.in_try
+                or imp.is_star
+                or imp.name is None
+                or not imp.module
+            ):
                 continue
 
-            target = ctx.index.resolve(f"{imp.module}.{imp.name}")
-            if target is None:
-                target = ctx.index.resolve(imp.module)
+            submodule = ctx.index.resolve(f"{imp.module}.{imp.name}")
+            target = submodule or ctx.index.resolve(imp.module)
             if target is not None:
-                graph.setdefault(module.name, []).append((target.name, imp.line))
+                # A submodule import is not a binding request from its parent.
+                imported_name = None if submodule is not None else imp.name
+                graph.setdefault(module.name, []).append((target.name, imported_name, imp.line))
 
     return graph
 
 
 def _top_level_import_path(
-    graph: dict[str, list[tuple[str, int]]],
+    graph: dict[str, list[tuple[str, str | None, int]]],
     start: str,
     goal: str,
-) -> tuple[list[str], int] | None:
-    """Find a top-level from-import path and its first import line."""
+) -> tuple[list[str], list[tuple[str, str | None, int]]] | None:
+    """Find a dependency path and retain each edge's imported name and line."""
     from collections import deque
 
     if start == goal:
-        return [start], 0
+        return [start], []
 
     queue = deque([start])
     visited = {start}
-    parent: dict[str, str] = {}
-    first_line: dict[str, int] = {}
+    parent: dict[str, tuple[str, str | None, int]] = {}
 
     while queue:
         current = queue.popleft()
-
-        for dependency, line in graph.get(current, []):
+        for dependency, imported_name, line in graph.get(current, []):
             if dependency in visited:
                 continue
 
             visited.add(dependency)
-            parent[dependency] = current
-            first_line[dependency] = line if current == start else first_line[current]
+            parent[dependency] = (current, imported_name, line)
 
             if dependency == goal:
                 path = [goal]
-                while path[-1] != start:
-                    path.append(parent[path[-1]])
+                edges = []
+                node = goal
+                while node != start:
+                    previous, name, edge_line = parent[node]
+                    edges.append((node, name, edge_line))
+                    path.append(previous)
+                    node = previous
                 path.reverse()
-                return path, first_line[goal]
+                edges.reverse()
+                return path, edges
 
             queue.append(dependency)
 
@@ -343,7 +357,7 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
     import_graph = _top_level_import_graph(ctx)
     for m in (*ctx.changed_modules(), *ctx.changed_notebooks()):
         for imp in m.imports:
-            if imp.in_try or not ctx.is_new_line(m, imp.line) or not idx.is_project_module(imp.module):
+            if imp.in_try or imp.in_main or not ctx.is_new_line(m, imp.line) or not idx.is_project_module(imp.module):
                 continue
 
             if imp.name is not None and not imp.is_star and not imp.in_function and not imp.type_checking:
@@ -355,10 +369,28 @@ def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
                 if submodule is None and target is not None:
                     cycle = _top_level_import_path(import_graph, target.name, m.name)
                     if cycle is not None:
-                        path, first_import_line = cycle
-                        bound_line = target.top_bound_lines.get(imp.name, 0)
+                        path, edges = cycle
 
-                        if bound_line and bound_line < first_import_line:
+                        # Every return-path edge imports a name from its
+                        # destination. That name must be bound before the
+                        # destination executes its next import in this cycle.
+                        # Do not check the candidate edge's requested name:
+                        # it is resolved after the target finishes loading.
+                        safe = True
+                        for i, (destination, imported_name, _line) in enumerate(edges):
+                            if imported_name is None:
+                                continue
+                            next_line = edges[i + 1][2] if i + 1 < len(edges) else imp.line
+                            destination_module = idx.resolve(destination)
+                            if destination_module is None:
+                                safe = False
+                                break
+                            bound_line = destination_module.top_bound_lines.get(imported_name, 0)
+                            if not bound_line or bound_line >= next_line:
+                                safe = False
+                                break
+
+                        if safe:
                             continue
 
                         route = " -> ".join(path)

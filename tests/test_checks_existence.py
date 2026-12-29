@@ -1628,6 +1628,31 @@ def test_wc101_silent_when_requested_package_name_precedes_cycle(repo):
     assert not circular
 
 
+def test_wc101_silent_for_import_only_inside_main_guard(repo):
+    repo.write(
+        {
+            "app/a.py": "from app.b import y\\nx = 1\\n",
+            "app/b.py": ('y = 1\\nif __name__ == "__main__":\\n    from app.c import z\\n'),
+            "app/c.py": "from app.a import x\\nz = 1\\n",
+        }
+    )
+
+    circular = [f for f in findings_for(repo.check(), "WC101") if "circular" in f.message.lower()]
+    assert not circular
+
+
+def test_wc101_silent_when_name_is_bound_on_other_side_of_cycle(repo):
+    repo.write(
+        {
+            "app/__init__.py": '__version__ = "1"\\nfrom app.a import h\\n',
+            "app/a.py": "from app import __version__\\nh = 1\\n",
+        }
+    )
+
+    circular = [f for f in findings_for(repo.check(), "WC101") if "circular" in f.message.lower()]
+    assert not circular
+
+
 def test_wc104_databricks_notebook_globals_are_silent(repo):
     repo.write(
         {
@@ -1705,6 +1730,8 @@ def test_wc101_silent_for_absolute_submodule_import_from_package_child(repo):
 
     circular = [f for f in findings_for(repo.check(), "WC101") if "circular" in f.message.lower()]
     assert not circular
+
+
 def test_wc105_silent_about_a_name_a_nested_function_rebinds(repo):
     repo.write(
         {
