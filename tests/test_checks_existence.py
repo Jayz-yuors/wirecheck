@@ -1506,3 +1506,47 @@ def test_wc104_databricks_near_misses_still_report(repo, code):
     repo.write({"app/nb.py": code})
     symbols = {f.symbol for f in findings_for(repo.check(), "WC104")}
     assert "spark" in symbols
+
+
+def test_wc101_silent_for_relative_import_of_package_submodule(repo):
+    repo.write(
+        {
+            "app/__init__.py": "VALUE = 1\n",
+            "app/u.py": "VALUE = 2\n",
+        }
+    ).commit("existing package")
+
+    repo.write({"app/__init__.py": "from . import u\n"})
+
+    circular = [f for f in findings_for(repo.check(), "WC101") if "circular" in f.message.lower()]
+    assert not circular
+
+
+def test_wc101_silent_for_absolute_submodule_import_in_package_init(repo):
+    repo.write(
+        {
+            "app/__init__.py": "from app.a import h\n",
+            "app/a.py": "def h(): ...\n",
+            "app/u.py": "VALUE = 1\n",
+        }
+    ).commit("existing package")
+
+    repo.write({"app/__init__.py": "from app.a import h\nfrom app import u\n"})
+
+    circular = [f for f in findings_for(repo.check(), "WC101") if "circular" in f.message.lower()]
+    assert not circular
+
+
+def test_wc101_silent_for_absolute_submodule_import_from_package_child(repo):
+    repo.write(
+        {
+            "app/__init__.py": "from app.a import h\n",
+            "app/a.py": "def h(): ...\n",
+            "app/u.py": "VALUE = 1\n",
+        }
+    ).commit("existing package")
+
+    repo.write({"app/a.py": "from app import u\n\ndef h(): ...\n"})
+
+    circular = [f for f in findings_for(repo.check(), "WC101") if "circular" in f.message.lower()]
+    assert not circular

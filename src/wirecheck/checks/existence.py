@@ -259,15 +259,8 @@ def unknowable_module(ctx: CheckContext, dotted: str) -> bool:
     return ctx.index.is_ignored(_candidate_paths(ctx, dotted))  # generated code such as protobuf or schema classes
 
 
-def _top_level_import_path(ctx: CheckContext, start: str, goal: str) -> tuple[list[str], int] | None:
-    """Find a top-level from-import path and the first import line on that path.
-
-    When an imported name is itself a project submodule, follow that submodule
-    rather than treating the import as a dependency on its parent package.
-    """
-    if start == goal:
-        return [start], 0
-
+def _top_level_import_graph(ctx: CheckContext) -> dict[str, list[tuple[str, int]]]:
+    """Build the graph of unconditional top-level from-import dependencies."""
     graph: dict[str, list[tuple[str, int]]] = {}
 
     for module in (*ctx.index.by_path.values(), *ctx.index.scripts.values()):
@@ -275,32 +268,50 @@ def _top_level_import_path(ctx: CheckContext, start: str, goal: str) -> tuple[li
             if imp.in_function or imp.type_checking or imp.in_try or imp.is_star or imp.name is None or not imp.module:
                 continue
 
-            target = None
-            if imp.name:
-                target = ctx.index.resolve(f"{imp.module}.{imp.name}")
+            target = ctx.index.resolve(f"{imp.module}.{imp.name}")
             if target is None:
                 target = ctx.index.resolve(imp.module)
-            if target is None:
-                continue
+            if target is not None:
+                graph.setdefault(module.name, []).append((target.name, imp.line))
 
-            graph.setdefault(module.name, []).append((target.name, imp.line))
+    return graph
 
-    queue: list[tuple[str, list[str], int | None]] = [(start, [start], None)]
-    visited: set[tuple[str, int | None]] = set()
+
+def _top_level_import_path(
+    graph: dict[str, list[tuple[str, int]]],
+    start: str,
+    goal: str,
+) -> tuple[list[str], int] | None:
+    """Find a top-level from-import path and its first import line."""
+    from collections import deque
+
+    if start == goal:
+        return [start], 0
+
+    queue = deque([start])
+    visited = {start}
+    parent: dict[str, str] = {}
+    first_line: dict[str, int] = {}
 
     while queue:
-        current, path, first_line = queue.pop(0)
-        state = (current, first_line)
-        if state in visited:
-            continue
-        visited.add(state)
+        current = queue.popleft()
 
         for dependency, line in graph.get(current, []):
-            edge_line = first_line if first_line is not None else line
-            if dependency == goal:
-                return [*path, dependency], edge_line
+            if dependency in visited:
+                continue
 
-            queue.append((dependency, [*path, dependency], edge_line))
+            visited.add(dependency)
+            parent[dependency] = current
+            first_line[dependency] = line if current == start else first_line[current]
+
+            if dependency == goal:
+                path = [goal]
+                while path[-1] != start:
+                    path.append(parent[path[-1]])
+                path.reverse()
+                return path, first_line[goal]
+
+            queue.append(dependency)
 
     return None
 
@@ -308,20 +319,27 @@ def _top_level_import_path(ctx: CheckContext, start: str, goal: str) -> tuple[li
 def unresolved_imports(ctx: CheckContext) -> Iterator[Finding]:
     """WC101: imports of project modules or names that do not exist."""
     idx = ctx.index
+    import_graph = _top_level_import_graph(ctx)
     for m in (*ctx.changed_modules(), *ctx.changed_notebooks()):
         for imp in m.imports:
             if imp.in_try or not ctx.is_new_line(m, imp.line) or not idx.is_project_module(imp.module):
                 continue
 
             if imp.name is not None and not imp.is_star and not imp.in_function and not imp.type_checking:
+                # Importing a project submodule through its package is not
+                # a dependency on the package itself.
+                submodule = idx.resolve(f"{imp.module}.{imp.name}")
                 target = idx.resolve(imp.module)
-                if target is not None:
-                    cycle = _top_level_import_path(ctx, target.name, m.name)
+
+                if submodule is None and target is not None:
+                    cycle = _top_level_import_path(import_graph, target.name, m.name)
                     if cycle is not None:
                         path, first_import_line = cycle
                         bound_line = target.top_bound_lines.get(imp.name, 0)
+
                         if bound_line and bound_line < first_import_line:
                             continue
+
                         route = " -> ".join(path)
                         yield finding(
                             "WC101",
